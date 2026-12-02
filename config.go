@@ -35,6 +35,13 @@ type AuthConfig struct {
 	AuthHeader  string       `mapstructure:"auth_header"`   // HTTP header containing the JWT token
 	AuthScheme  string       `mapstructure:"auth_scheme"`   // Authentication scheme/prefix (e.g., "Bearer")
 	Claims      ClaimsConfig `mapstructure:"claims"`        // JWT claim field names
+
+	// Optional checks on the user's token. Each one is skipped when empty.
+	// Entra signs tokens for every tenant with the same keys, so a valid
+	// signature alone does not prove the token is from your tenant or app.
+	Audience []string `mapstructure:"audience"`  // Accepted "aud" values, e.g. the Grafana app's client ID
+	Issuer   string   `mapstructure:"issuer"`    // Required "iss" value
+	TenantID string   `mapstructure:"tenant_id"` // Required "tid" value (Entra ID)
 }
 
 type WebConfig struct {

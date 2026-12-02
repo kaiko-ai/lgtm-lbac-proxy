@@ -357,3 +357,77 @@ func TestParseJwtToken_MissingCustomClaim(t *testing.T) {
 	assert.Equal(t, "", oauthToken.PreferredUsername)
 	assert.Equal(t, "user@example.com", oauthToken.Email)
 }
+
+func TestGetToken_ClaimChecks(t *testing.T) {
+	const tenant = "11111111-1111-1111-1111-111111111111"
+	good := map[string]interface{}{
+		"preferred_username": "u",
+		"groups":             []interface{}{"g"},
+		"aud":                "grafana-client-id",
+		"iss":                "https://login.microsoftonline.com/" + tenant + "/v2.0",
+		"tid":                tenant,
+	}
+	with := func(k string, v interface{}) map[string]interface{} {
+		c := map[string]interface{}{}
+		for key, val := range good {
+			c[key] = val
+		}
+		if v == nil {
+			delete(c, k)
+		} else {
+			c[k] = v
+		}
+		return c
+	}
+	cases := []struct {
+		name   string
+		claims map[string]interface{}
+		ok     bool
+	}{
+		{"all match", good, true},
+		{"aud as list", with("aud", []interface{}{"other", "grafana-client-id"}), true},
+		{"wrong aud", with("aud", "other-app"), false},
+		{"no aud", with("aud", nil), false},
+		{"wrong iss", with("iss", "https://login.microsoftonline.com/x/v2.0"), false},
+		{"other tenant", with("tid", "22222222-2222-2222-2222-222222222222"), false},
+		{"no tid", with("tid", nil), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			app, _, pk := setupTestMainWithPrivateKey()
+			app.Cfg.Auth.Audience = []string{"grafana-client-id"}
+			app.Cfg.Auth.Issuer = "https://login.microsoftonline.com/" + tenant + "/v2.0"
+			app.Cfg.Auth.TenantID = tenant
+			tok, err := genJWKSWithCustomClaims(tc.claims, pk)
+			assert.NoError(t, err)
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.Header.Set("Authorization", "Bearer "+tok)
+
+			got, err := getToken(req, &app)
+
+			if tc.ok {
+				assert.NoError(t, err)
+				assert.Equal(t, "u", got.PreferredUsername)
+			} else {
+				assert.EqualError(t, err, "invalid token")
+				assert.Equal(t, OAuthToken{}, got)
+			}
+		})
+	}
+}
+
+func TestGetToken_ClaimChecksOffByDefault(t *testing.T) {
+	app, _, pk := setupTestMainWithPrivateKey()
+	tok, err := genJWKSWithCustomClaims(map[string]interface{}{
+		"preferred_username": "u",
+		"aud":                "anything",
+		"tid":                "any-tenant",
+	}, pk)
+	assert.NoError(t, err)
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+
+	_, err = getToken(req, &app)
+
+	assert.NoError(t, err)
+}

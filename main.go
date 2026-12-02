@@ -70,8 +70,13 @@ func (a *App) StartServer() {
 
 	go func() {
 		mdlw := middleware.New(middleware.Config{
-			Recorder: metrics.NewRecorder(metrics.Config{}),
-			Service:  "lgtm_lbac_proxy",
+			Recorder: metrics.NewRecorder(metrics.Config{
+				// Queries to Loki and Tempo can run for tens of seconds. The
+				// default buckets stop at 10 s, so slow requests would all land
+				// in +Inf.
+				DurationBuckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 20, 30, 60},
+			}),
+			Service: "lgtm_lbac_proxy",
 		})
 
 		if err := http.ListenAndServe(fmt.Sprintf("%s:%d", a.Cfg.Web.Host, a.Cfg.Web.ProxyPort), std.Handler("/", mdlw, a.e)); err != nil {
