@@ -18,6 +18,8 @@ type OAuthToken struct {
 	PreferredUsername string   `json:"preferred_username"`
 	Email             string   `json:"email"`
 	jwt.RegisteredClaims
+
+	claims jwt.MapClaims // all claims, for checkTokenClaims
 }
 
 // UserIdentity represents the minimal identity information needed for label lookup.
@@ -50,7 +52,15 @@ func getToken(r *http.Request, a *App) (OAuthToken, error) {
 		if err != nil {
 			return OAuthToken{}, err
 		}
-		return parseAndValidateToken(tokenString, a)
+		oauthToken, err := parseAndValidateToken(tokenString, a)
+		if err != nil {
+			return OAuthToken{}, err
+		}
+		if err := checkTokenClaims(oauthToken.claims, a.Cfg.Auth); err != nil {
+			log.Warn().Err(err).Str("user", oauthToken.PreferredUsername).Msg("Token rejected")
+			return OAuthToken{}, fmt.Errorf("invalid token")
+		}
+		return oauthToken, nil
 	}
 
 	if a.Cfg.Alert.Enabled {
@@ -127,6 +137,8 @@ func parseJwtToken(tokenString string, a *App) (OAuthToken, *jwt.Token, error) {
 		log.Trace().Msg("Token is invalid")
 	}
 
+	oAuthToken.claims = claimsMap
+
 	if v, ok := claimsMap[a.Cfg.Web.OAuthUsernameClaim].(string); ok {
 		oAuthToken.PreferredUsername = v
 		log.Trace().Str("claim", a.Cfg.Web.OAuthUsernameClaim).Str("value", v).Msg("Username claim")
@@ -183,4 +195,42 @@ func validateLabelPolicy(token OAuthToken, a *App) (*LabelPolicy, bool, error) {
 
 func isAdmin(token OAuthToken, a *App) bool {
 	return ContainsIgnoreCase(token.Groups, a.Cfg.Admin.Group) && a.Cfg.Admin.Bypass
+}
+
+// checkTokenClaims checks the token's aud, iss and tid against the auth config.
+// A check whose setting is empty is skipped.
+func checkTokenClaims(claims jwt.MapClaims, cfg AuthConfig) error {
+	if len(cfg.Audience) > 0 {
+		aud, err := claims.GetAudience()
+		if err != nil {
+			return fmt.Errorf("bad aud claim: %w", err)
+		}
+		if !anyIn(aud, cfg.Audience) {
+			return fmt.Errorf("aud %v is not accepted", []string(aud))
+		}
+	}
+	if cfg.Issuer != "" {
+		iss, err := claims.GetIssuer()
+		if err != nil || iss != cfg.Issuer {
+			return fmt.Errorf("iss %q is not accepted", iss)
+		}
+	}
+	if cfg.TenantID != "" {
+		tid, _ := claims["tid"].(string)
+		if tid != cfg.TenantID {
+			return fmt.Errorf("tid %q is not accepted", tid)
+		}
+	}
+	return nil
+}
+
+func anyIn(have, want []string) bool {
+	for _, h := range have {
+		for _, w := range want {
+			if h == w {
+				return true
+			}
+		}
+	}
+	return false
 }
