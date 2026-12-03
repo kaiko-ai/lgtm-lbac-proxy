@@ -1,10 +1,10 @@
 package main
 
 import (
-	"github.com/VictoriaMetrics/metricsql"
 	"strings"
 	"testing"
 
+	"github.com/VictoriaMetrics/metricsql"
 	"github.com/prometheus/prometheus/promql/parser"
 )
 
