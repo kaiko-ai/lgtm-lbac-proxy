@@ -1,6 +1,7 @@
 package main
 
 import (
+	"github.com/VictoriaMetrics/metricsql"
 	"strings"
 	"testing"
 
@@ -263,7 +264,7 @@ func TestPromQLEnforcer_Enforce(t *testing.T) {
 				},
 				Logic: LogicAND,
 			},
-			want:    `{__name__="up", namespace="prod"}`,
+			want:    `up{namespace="prod"}`,
 			wantErr: false,
 		},
 		{
@@ -367,5 +368,62 @@ func TestPromQLEnforcer_EnforceMulti_InvalidPolicy(t *testing.T) {
 				t.Errorf("EnforceMulti() expected validation error but got nil")
 			}
 		})
+	}
+}
+
+func TestPromQLEnforcer_MetricsQLAndScoping(t *testing.T) {
+	policy := LabelPolicy{
+		Rules: []LabelRule{{Name: "namespace", Operator: "=~", Values: []string{"^(mine)$"}}},
+		Logic: LogicAND,
+	}
+	tests := []struct {
+		name  string
+		query string
+		want  string
+	}{
+		{
+			name:  "MetricsQL function",
+			query: `sum(increase_pure(requests_total[1h]))`,
+			want:  `sum(increase_pure(requests_total{namespace=~"^(mine)$"}[1h]))`,
+		},
+		{
+			name:  "every selector is scoped, not only the first",
+			query: `up{namespace="mine"} or up`,
+			want:  `up{namespace="mine"} or up{namespace=~"^(mine)$"}`,
+		},
+		{
+			name:  "negative filter alone still gets the policy",
+			query: `up{namespace!="mine"}`,
+			want:  `up{namespace!="mine",namespace=~"^(mine)$"}`,
+		},
+		{
+			name:  "each or-group in a selector is scoped",
+			query: `{__name__="a" or __name__="b"}`,
+			want:  `{__name__="a",namespace=~"^(mine)$" or __name__="b",namespace=~"^(mine)$"}`,
+		},
+		{
+			name:  "WITH templates are expanded and scoped",
+			query: `with (x = up) x`,
+			want:  `up{namespace=~"^(mine)$"}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := PromQLEnforcer{}.Enforce(tt.query, policy)
+			if err != nil {
+				t.Fatalf("Enforce() error = %v", err)
+			}
+			want, err := metricsql.Parse(tt.want)
+			if err != nil {
+				t.Fatalf("bad want: %v", err)
+			}
+			if got != string(want.AppendString(nil)) {
+				t.Errorf("Enforce() = %s, want %s", got, want.AppendString(nil))
+			}
+		})
+	}
+
+	if _, err := (PromQLEnforcer{}).Enforce(`increase_pure(x{namespace="other"}[1h])`, policy); err == nil {
+		t.Error("Enforce() allowed a namespace outside the policy")
 	}
 }

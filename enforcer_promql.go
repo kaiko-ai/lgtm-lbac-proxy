@@ -4,66 +4,126 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/VictoriaMetrics/metricsql"
 	"github.com/rs/zerolog/log"
 
 	"github.com/prometheus/prometheus/model/labels"
-	"github.com/prometheus/prometheus/promql/parser"
 )
 
-// PromQLEnforcer is a struct with methods to enforce specific rules on Prometheus Query Language (PromQL) queries.
+// PromQLEnforcer enforces label policies on metrics queries.
+//
+// Queries are parsed as MetricsQL, the VictoriaMetrics query language. It is a
+// superset of PromQL, so PromQL queries keep working, and VictoriaMetrics
+// functions such as increase_pure are accepted too.
 type PromQLEnforcer struct{}
 
-// Enforce enhances a given PromQL query with multi-label enforcement based on LabelPolicy.
-// It supports multiple label rules with different operators (=, !=, =~, !~) combined with AND logic.
-// Returns the enhanced query or an error if the query cannot be parsed or is not compliant.
+// Enforce adds the policy's label filters to every series selector in the query.
+//
+// A selector that already has a positive filter (= or =~) on a policy label is
+// checked against the policy and left as it is. Every other selector gets the
+// policy filter, including one that only has a negative filter (!= or !~) on
+// that label: a negative filter alone would match everything else.
 func (PromQLEnforcer) Enforce(query string, policy LabelPolicy) (string, error) {
 	log.Trace().Str("function", "enforce").Str("query", query).Interface("policy", policy).Msg("input")
 
-	// Validate policy
 	if err := policy.Validate(); err != nil {
 		return "", fmt.Errorf("invalid policy: %w", err)
 	}
 
-	// Handle empty query - build from scratch
 	if query == "" {
 		query = buildQueryFromPolicy(policy)
 		log.Trace().Str("function", "enforce").Str("query", query).Msg("built from empty")
 	}
 
-	// Parse the query
-	expr, err := parser.NewParser(parser.Options{}).ParseExpr(query)
+	expr, err := metricsql.Parse(query)
 	if err != nil {
 		return "", fmt.Errorf("failed to parse query: %w", err)
 	}
 
-	// Extract existing labels from query
-	queryLabels := extractAllLabelsAndMatchers(expr)
-
-	// Validate existing matchers against policy
-	if err := validateQueryAgainstPolicy(queryLabels, policy); err != nil {
-		return "", err
+	allowed := allowedValuesByLabel(policy)
+	policyFilters := make([]metricsql.LabelFilter, 0, len(policy.Rules))
+	for _, rule := range policy.Rules {
+		policyFilters = append(policyFilters, matcherToFilter(ruleToMatcher(rule)))
 	}
 
-	// Build matchers for each rule in policy
-	matchers := buildMatchersFromPolicy(policy, queryLabels)
-
-	// Inject matchers into the query
-	if err := injectMatchers(expr, matchers); err != nil {
-		return "", fmt.Errorf("failed to inject matchers: %w", err)
+	var enforceErr error
+	metricsql.VisitAll(expr, func(e metricsql.Expr) {
+		me, ok := e.(*metricsql.MetricExpr)
+		if !ok || enforceErr != nil {
+			return
+		}
+		// A selector can hold several groups joined by `or`: {a="1" or b="2"}.
+		// Each group is a selector of its own, so each is enforced.
+		for i, group := range me.LabelFilterss {
+			group, err := enforceFilterGroup(group, allowed, policyFilters)
+			if err != nil {
+				enforceErr = err
+				return
+			}
+			me.LabelFilterss[i] = group
+		}
+	})
+	if enforceErr != nil {
+		return "", enforceErr
 	}
 
-	result := expr.String()
+	result := string(expr.AppendString(nil))
 	log.Trace().Str("function", "enforce").Str("query", result).Msg("output")
 	return result, nil
 }
 
-// buildQueryFromPolicy constructs a minimal PromQL query from LabelPolicy rules.
+// enforceFilterGroup checks the positive filters on policy labels and adds the
+// policy filter for every policy label without one.
+func enforceFilterGroup(group []metricsql.LabelFilter, allowed map[string]*allowedValues, policyFilters []metricsql.LabelFilter) ([]metricsql.LabelFilter, error) {
+	scoped := make(map[string]bool)
+	present := make(map[metricsql.LabelFilter]bool)
+	for _, lf := range group {
+		present[lf] = true
+		allowedValues, hasRule := allowed[lf.Label]
+		if !hasRule || lf.IsNegative {
+			continue
+		}
+		if err := validateMatcherWithValues(filterToMatcher(lf), allowedValues); err != nil {
+			return nil, err
+		}
+		scoped[lf.Label] = true
+	}
+	for _, pf := range policyFilters {
+		if !scoped[pf.Label] && !present[pf] {
+			group = append(group, pf)
+		}
+	}
+	return group, nil
+}
+
+func matcherToFilter(m *labels.Matcher) metricsql.LabelFilter {
+	return metricsql.LabelFilter{
+		Label:      m.Name,
+		Value:      m.Value,
+		IsRegexp:   m.Type == labels.MatchRegexp || m.Type == labels.MatchNotRegexp,
+		IsNegative: m.Type == labels.MatchNotEqual || m.Type == labels.MatchNotRegexp,
+	}
+}
+
+func filterToMatcher(lf metricsql.LabelFilter) *labels.Matcher {
+	t := labels.MatchEqual
+	switch {
+	case lf.IsRegexp && lf.IsNegative:
+		t = labels.MatchNotRegexp
+	case lf.IsRegexp:
+		t = labels.MatchRegexp
+	case lf.IsNegative:
+		t = labels.MatchNotEqual
+	}
+	return &labels.Matcher{Name: lf.Label, Type: t, Value: lf.Value}
+}
+
+// buildQueryFromPolicy constructs a minimal query from LabelPolicy rules.
 // Example: {namespace=~"prod|staging", team!="frontend"}
 func buildQueryFromPolicy(policy LabelPolicy) string {
 	var matchers []string
 	for _, rule := range policy.Rules {
-		matcher := buildMatcherString(rule)
-		matchers = append(matchers, matcher)
+		matchers = append(matchers, buildMatcherString(rule))
 	}
 	return fmt.Sprintf("{%s}", strings.Join(matchers, ", "))
 }
@@ -71,138 +131,24 @@ func buildQueryFromPolicy(policy LabelPolicy) string {
 // buildMatcherString creates a matcher string from a LabelRule.
 // Handles multiple values by combining them with regex OR (|).
 func buildMatcherString(rule LabelRule) string {
-	operator := rule.Operator
-	value := rule.Values[0]
-
-	// For multiple values, use regex operator and combine with |
-	if len(rule.Values) > 1 {
-		value = strings.Join(rule.Values, "|")
-		if operator == OperatorEquals {
-			operator = OperatorRegexMatch
-		} else if operator == OperatorNotEquals {
-			operator = OperatorRegexNoMatch
-		}
-	}
-
-	return fmt.Sprintf("%s%s%q", rule.Name, operator, value)
+	m := ruleToMatcher(rule)
+	return fmt.Sprintf("%s%s%q", m.Name, m.Type, m.Value)
 }
 
-// extractAllLabelsAndMatchers extracts all label matchers from the query expression.
-// Returns a map of label name to list of matchers for that label.
-func extractAllLabelsAndMatchers(expr parser.Expr) map[string][]*labels.Matcher {
-	labelMatchers := make(map[string][]*labels.Matcher)
-
-	parser.Inspect(expr, func(node parser.Node, path []parser.Node) error {
-		if vector, ok := node.(*parser.VectorSelector); ok {
-			for _, matcher := range vector.LabelMatchers {
-				labelMatchers[matcher.Name] = append(labelMatchers[matcher.Name], matcher)
-			}
-		}
-		return nil
-	})
-
-	return labelMatchers
-}
-
-// validateQueryAgainstPolicy checks if existing query matchers comply with the policy.
-// Returns an error if any matcher violates the policy constraints.
-func validateQueryAgainstPolicy(queryLabels map[string][]*labels.Matcher, policy LabelPolicy) error {
-	// Values allowed per label across all rules (OR logic), including the
-	// regexes of `=~` rules.
-	allowedValuesMap := allowedValuesByLabel(policy)
-
-	// Check each existing matcher
-	for labelName, matchers := range queryLabels {
-		allowedValues, hasRule := allowedValuesMap[labelName]
-		if !hasRule {
-			// Label not in policy - skip validation (policy will be injected)
-			continue
-		}
-
-		// Validate each matcher for this label
-		for _, matcher := range matchers {
-			if err := validateMatcherWithValues(matcher, allowedValues); err != nil {
-				return err
-			}
-		}
-	}
-
-	return nil
-}
-
-// validateMatcherWithValues checks if a matcher complies with the allowed values.
+// validateMatcherWithValues checks if a positive matcher complies with the allowed values.
 func validateMatcherWithValues(matcher *labels.Matcher, allowedValues *allowedValues) error {
-	// For equality matchers, check if value is allowed
-	if matcher.Type == labels.MatchEqual {
+	switch matcher.Type {
+	case labels.MatchEqual:
 		if !allowedValues.allows(matcher.Value) {
 			return fmt.Errorf("unauthorized %s: %s", matcher.Name, matcher.Value)
 		}
-	}
-
-	// For regex matchers, check if all pipe-separated values are allowed
-	if matcher.Type == labels.MatchRegexp {
-		values := strings.Split(matcher.Value, "|")
-		for _, v := range values {
+	case labels.MatchRegexp:
+		// Every pipe-separated alternative must be allowed.
+		for _, v := range strings.Split(matcher.Value, "|") {
 			if !allowedValues.allows(v) {
 				return fmt.Errorf("unauthorized %s: %s", matcher.Name, v)
 			}
 		}
 	}
-
-	// For not-equal and negative regex, we allow them if they're more restrictive
-	// (this is a complex semantic check that would require analyzing the full boolean logic)
-
-	return nil
-}
-
-// validateMatcher checks if a single matcher complies with the policy rule.
-// Deprecated: Use validateMatcherWithValues instead.
-func validateMatcher(matcher *labels.Matcher, rule *LabelRule) error {
-	return validateMatcherWithValues(matcher, allowedValuesByLabel(LabelPolicy{Rules: []LabelRule{*rule}})[rule.Name])
-}
-
-// buildMatchersFromPolicy creates label matchers from policy rules.
-// Skips rules that already have valid matchers in the query.
-func buildMatchersFromPolicy(policy LabelPolicy, existingLabels map[string][]*labels.Matcher) []*labels.Matcher {
-	var matchers []*labels.Matcher
-
-	for _, rule := range policy.Rules {
-		// Skip if this label already has matchers (already validated)
-		if _, exists := existingLabels[rule.Name]; exists {
-			continue
-		}
-
-		matcher := ruleToMatcher(rule)
-		matchers = append(matchers, matcher)
-	}
-
-	return matchers
-}
-
-// injectMatchers injects label matchers into all vector selectors in the expression.
-func injectMatchers(expr parser.Expr, matchers []*labels.Matcher) error {
-	if len(matchers) == 0 {
-		return nil
-	}
-
-	parser.Inspect(expr, func(node parser.Node, path []parser.Node) error {
-		if vector, ok := node.(*parser.VectorSelector); ok {
-			// Add matchers that don't already exist
-			for _, newMatcher := range matchers {
-				hasLabel := false
-				for _, existing := range vector.LabelMatchers {
-					if existing.Name == newMatcher.Name {
-						hasLabel = true
-						break
-					}
-				}
-				if !hasLabel {
-					vector.LabelMatchers = append(vector.LabelMatchers, newMatcher)
-				}
-			}
-		}
-		return nil
-	})
-
 	return nil
 }
