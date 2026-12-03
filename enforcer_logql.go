@@ -102,8 +102,13 @@ func EnforceMultiLabelMatchers(queryMatches []*labels.Matcher, policy LabelPolic
 	// regexes of `=~` rules.
 	allowedValuesMap := allowedValuesByLabel(policy)
 
-	// Validate existing matchers against policy
+	// Validate existing positive matchers against policy. A negative matcher
+	// (!= or !~) alone matches everything else, so it does not count and the
+	// policy matcher is still added.
 	for _, queryMatcher := range queryMatches {
+		if queryMatcher.Type == labels.MatchNotEqual || queryMatcher.Type == labels.MatchNotRegexp {
+			continue
+		}
 		if allowedValues, hasRule := allowedValuesMap[queryMatcher.Name]; hasRule {
 			foundRules[queryMatcher.Name] = true
 

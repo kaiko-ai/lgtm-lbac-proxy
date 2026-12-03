@@ -372,3 +372,17 @@ func TestLogQLEnforcer_EmptyQuery_ConsolidatedPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestLogQLEnforcer_NegativeMatcherStillScoped(t *testing.T) {
+	policy := LabelPolicy{
+		Rules: []LabelRule{{Name: "namespace", Operator: "=~", Values: []string{"^(mine)$"}}},
+		Logic: LogicAND,
+	}
+	got, err := LogQLEnforcer{}.Enforce(`{namespace!="mine"}`, policy)
+	if err != nil {
+		t.Fatalf("Enforce() error = %v", err)
+	}
+	if want := `{namespace!="mine", namespace=~"^(mine)$"}`; got != want {
+		t.Errorf("Enforce() = %s, want %s", got, want)
+	}
+}
